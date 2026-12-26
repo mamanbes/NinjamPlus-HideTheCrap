@@ -61,16 +61,37 @@ class IntervalDisplayComponent : public juce::Component
 public:
     IntervalDisplayComponent(NinjamVst3AudioProcessor& p) : processor(p) {}
 
+    void refresh()
+    {
+        if (!isShowing())
+            return;
+
+        const int rawBpi = processor.getBPI();
+        const int nextBpi = rawBpi > 0 ? rawBpi : 4;
+        const float next = juce::jlimit(0.0f, 1.0f, processor.getIntervalProgress()) * (float)nextBpi;
+        const bool changed = processor.copyChordTimelineIfChanged(revision, chordTimeline);
+        if (!changed && bpi == nextBpi && next == totalBeats)
+            return;
+
+        const int previous = (int)totalBeats;
+        const int beat = (int)next;
+        totalBeats = next;
+        if (changed || bpi != nextBpi || beat < previous || beat > previous + 1)
+        {
+            bpi = nextBpi;
+            repaint();
+            return;
+        }
+
+        // Include the previous cell when its pulse becomes a solid beat.
+        const float width = (float)getWidth() / (float)bpi;
+        repaint(juce::Rectangle<float>(previous * width, 0.0f, (beat - previous + 1) * width,
+                                       (float)getHeight()).getSmallestIntegerContainer().expanded(2));
+    }
+
     void paint(juce::Graphics& g) override
     {
-        int bpi = processor.getBPI();
-        if (bpi <= 0)
-            bpi = 4;
-
-        const float progress = juce::jlimit(0.0f, 1.0f, processor.getIntervalProgress());
-        const float totalBeats = progress * (float)bpi;
         const int currentBeat = (int)totalBeats;
-
         auto bounds = getLocalBounds().toFloat();
         auto chordArea = bounds.removeFromTop(18.0f);
         bounds.removeFromTop(3.0f);
@@ -80,10 +101,14 @@ public:
         const juce::Colour onColor = juce::Colour(0xFFFFFDD0);
         const juce::Colour offColor = juce::Colours::black.withAlpha(0.3f);
         const juce::Colour chordColor = juce::Colour(0xff56d8c9);
-        const auto chordTimeline = processor.getMasterChordTimeline();
+        const auto clip = g.getClipBounds().expanded(2);
+        if (blockWidth <= 0.0f)
+            return;
+        const int first = juce::jlimit(0, bpi, (int)(clip.getX() / blockWidth));
+        const int end = juce::jlimit(first, bpi, (int)(clip.getRight() / blockWidth) + 1);
         const float chordBlockWidth = chordArea.getWidth() / (float)bpi;
 
-        for (int i = 0; i < bpi; ++i)
+        for (int i = first; i < end; ++i)
         {
             auto cell = juce::Rectangle<float>(chordArea.getX() + (float)i * chordBlockWidth,
                                                chordArea.getY(),
@@ -111,7 +136,7 @@ public:
             }
         }
 
-        for (int i = 0; i < bpi; ++i)
+        for (int i = first; i < end; ++i)
         {
             auto blockArea = juce::Rectangle<float>(bounds.getX() + (float)i * blockWidth,
                                                     bounds.getY(),
@@ -175,6 +200,10 @@ public:
     }
 
 private:
+    unsigned revision = 0;
+    std::vector<juce::String> chordTimeline;
+    int bpi = 4;
+    float totalBeats = 0.0f;
     NinjamVst3AudioProcessor& processor;
 };
 
@@ -705,7 +734,7 @@ public:
     }
 };
 
-class UserChannelStrip : public juce::Component, public juce::Timer
+class UserChannelStrip : public juce::Component
 {
 public:
     UserChannelStrip(NinjamVst3AudioProcessor& p, int userIdx);
@@ -714,7 +743,7 @@ public:
     void paint(juce::Graphics& g) override;
     void paintOverChildren(juce::Graphics& g) override;
     void resized() override;
-    void timerCallback() override;
+    void updateLevels(bool refreshVisuals, bool lowCpu);
     void mouseDown(const juce::MouseEvent& event) override;
     void mouseUp(const juce::MouseEvent& event) override;
 
@@ -828,6 +857,8 @@ private:
     bool showOutputSelector = true;
     int cachedTotalOutputs = -1;
     
+    double nextTooltipMs = 0.0;
+    juce::Rectangle<int> meterArea(int channel = -1) const;
     float currentPeakL = 0.0f;
     float currentPeakR = 0.0f;
     double clipStartMs = 0.0;
@@ -1230,16 +1261,17 @@ class MasterPeakMeter : public juce::Component
 public:
     void setPeak(float newPeak)
     {
-        peakL = juce::jlimit(0.0f, 2.0f, newPeak);
-        peakR = peakL;
-        repaint();
+        setPeak(newPeak, newPeak);
     }
 
     void setPeak(float newPeakL, float newPeakR)
     {
-        peakL = juce::jlimit(0.0f, 2.0f, newPeakL);
-        peakR = juce::jlimit(0.0f, 2.0f, newPeakR);
-        repaint();
+        const float left = juce::jlimit(0.0f, 2.0f, newPeakL);
+        const float right = juce::jlimit(0.0f, 2.0f, newPeakR);
+        if (displayChanged(peakL, left) || displayChanged(peakR, right))
+            repaint();
+        peakL = left;
+        peakR = right;
     }
 
     void paint(juce::Graphics& g) override
@@ -1261,6 +1293,28 @@ public:
         return juce::jmap(juce::jlimit(meterMinDb, meterMaxDb, db),
                           meterMinDb, meterMaxDb,
                           0.0f, 1.0f);
+    }
+
+    static float segmentThreshold(int i)
+    {
+        return ((float)i + (i >= numSegments - 2 ? 0.0f : 0.5f)) / (float)numSegments;
+    }
+
+    static bool displayChanged(float before, float after)
+    {
+        if (before > 1.0f || after > 1.0f)
+            return true; // Animated glow above zero dB.
+        if (before == after)
+            return false;
+        const float a = dbToMeterProportion(peakToDb(before));
+        const float b = dbToMeterProportion(peakToDb(after));
+        for (int i = 0; i < numSegments; ++i)
+        {
+            const float threshold = segmentThreshold(i);
+            if ((threshold <= a) != (threshold <= b))
+                return true;
+        }
+        return false;
     }
 
     static float meterProportionToDb(float proportion)
@@ -1462,7 +1516,7 @@ private:
             const bool redSegment = i >= numSegments - 2;
             const juce::Colour base = redSegment ? juce::Colour(0xffff1f1f)
                                                  : colourForDb(meterProportionToDb(segmentProportion));
-            const float litThreshold = redSegment ? ((float)i / (float)numSegments) : segmentProportion;
+            const float litThreshold = segmentThreshold(i);
             const bool lit = litThreshold <= fillProportion;
 
             if (lit && h > 2)
@@ -1538,7 +1592,7 @@ private:
             const bool redSegment = i >= numSegments - 2;
             const juce::Colour base = redSegment ? juce::Colour(0xffff1f1f)
                                                  : colourForDb(meterProportionToDb(segmentProportion));
-            const float litThreshold = redSegment ? ((float)i / (float)numSegments) : segmentProportion;
+            const float litThreshold = segmentThreshold(i);
             const bool lit = litThreshold <= fillProportion;
 
             if (lit && w > 2)
@@ -1609,7 +1663,7 @@ private:
     float peakR = 0.0f;
 };
 
-class UserListComponent : public juce::Component
+class UserListComponent : public juce::Component, private juce::Timer
 {
 public:
     UserListComponent(NinjamVst3AudioProcessor& p);
@@ -1618,6 +1672,7 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
 
+    void setLowCpu(bool enabled) { lowCpu = enabled; }
     void updateContent();
     void setLayoutMode(bool horizontal); // True = Horizontal Mixer, False = Vertical List
     void setAllClipEnabled(bool enabled);
@@ -1631,6 +1686,9 @@ public:
 
 private:
     NinjamVst3AudioProcessor& processor;
+    void timerCallback() override;
+    bool lowCpu = false;
+    double nextVisualMs = 0.0;
     juce::Viewport viewport;
     juce::Component contentComponent;
     std::vector<std::unique_ptr<UserChannelStrip>> strips;
@@ -2980,6 +3038,9 @@ private:
     LeftClickOnlyTextButton usersPopoutButton{ "Popout" };
     juce::Label maxChannelsLabel{ "MaxCh", "Max Ch: --" };
     UserListComponent userList;
+    bool lowCpuMode = false;
+    double nextIntervalRefreshMs = 0.0;
+    double nextLocalStatsMs = 0.0;
     std::unique_ptr<juce::DocumentWindow> remoteUsersWindow;
     bool usersPoppedOut = false;
 

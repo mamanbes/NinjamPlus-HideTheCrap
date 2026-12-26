@@ -661,6 +661,8 @@ struct WinVideoReader : public juce::Thread
 {
     static constexpr int64 maxInMemoryVideoBytes = 50 * 1024 * 1024;
 
+    std::atomic<bool> paused { false };
+
     WinVideoReader() : juce::Thread ("BgVideoDecoder") {}
 
     ~WinVideoReader() override
@@ -752,6 +754,12 @@ struct WinVideoReader : public juce::Thread
                 continue;   // go straight back to decode after looping
             }
 
+            if (paused.load())
+            {
+                wait(100);
+                nextFrameDeadlineMs = juce::Time::getMillisecondCounterHiRes();
+                continue;
+            }
             auto img = decodeNextFrame();
             const double nowMs = juce::Time::getMillisecondCounterHiRes();
             if (img.isValid())
@@ -4310,11 +4318,23 @@ public:
         setSize(640, 220);
     }
 
+    void refresh()
+    {
+        blocks.refresh();
+        const int rawBpi = processor.getBPI();
+        const int nextBpi = rawBpi > 0 ? rawBpi : 4;
+        const int nextBeat = juce::jlimit(1, nextBpi, (int)(processor.getIntervalProgress() * nextBpi) + 1);
+        if (beat != nextBeat || bpi != nextBpi)
+        {
+            beat = nextBeat;
+            bpi = nextBpi;
+            repaint(getLocalBounds().withTrimmedBottom(getHeight() / 3));
+        }
+    }
+
     void paint(juce::Graphics& g) override
     {
         g.fillAll(juce::Colours::black);
-        const int bpi = processor.getBPI() > 0 ? processor.getBPI() : 4;
-        const int beat = juce::jlimit(1, bpi, (int)(juce::jlimit(0.0f, 1.0f, processor.getIntervalProgress()) * (float)bpi) + 1);
         const auto area = getLocalBounds().withTrimmedBottom(getHeight() / 3);
         g.setColour(juce::Colour(0xFFFFFDD0));
         g.setFont(juce::Font((float)area.getHeight() * 0.85f, juce::Font::bold));
@@ -4328,6 +4348,7 @@ public:
 
 private:
     NinjamVst3AudioProcessor& processor;
+    int beat = 1, bpi = 4;
     IntervalDisplayComponent blocks;
 };
 
@@ -12125,11 +12146,20 @@ void NinjamVst3AudioProcessorEditor::timerCallback()
 {
     enforceHiddenFeaturesOff();
     resizeMixerPopoutToContent();
-    if (bpiWindow != nullptr)
-        if (auto* content = dynamic_cast<juce::DocumentWindow*>(bpiWindow.get())->getContentComponent())
-            content->repaint();
-
     const double nowMs = juce::Time::getMillisecondCounterHiRes();
+    const bool refreshMeters = !lowCpuMode || nowMs >= nextIntervalRefreshMs;
+    if (refreshMeters)
+    {
+        nextIntervalRefreshMs = nowMs + 95.0;
+        intervalDisplay.refresh();
+        if (bpiWindow != nullptr && bpiWindow->isShowing())
+            if (auto* popup = dynamic_cast<BpiPopupComponent*>(bpiWindow->getContentComponent()))
+                popup->refresh();
+    }
+#if JUCE_WINDOWS
+    if (videoFrameReader != nullptr)
+        videoFrameReader->paused.store(lowCpuMode || !isShowing());
+#endif
     int loadedVst3Count = 0;
     for (int slot = 0; slot < NinjamVst3AudioProcessor::maxVst3Plugins; ++slot)
         loadedVst3Count += audioProcessor.getVst3PluginName(slot).isNotEmpty() ? 1 : 0;
@@ -12444,7 +12474,8 @@ void NinjamVst3AudioProcessorEditor::timerCallback()
         const float peakL = audioProcessor.getLocalChannelPeakLeft(i);
         const float peakR = audioProcessor.getLocalChannelPeakRight(i);
         const float peak = juce::jmax(peakL, peakR);
-        localPeakMeters[(size_t)i].setPeak(peakL, peakR);
+        if (refreshMeters)
+            localPeakMeters[(size_t)i].setPeak(peakL, peakR);
         clipPulseNeedsRepaint |= updateClipPulseState(peak, localClipStartMs[(size_t)i], localClipPulsing[(size_t)i]);
 
         float db = -60.0f;
@@ -12456,7 +12487,8 @@ void NinjamVst3AudioProcessorEditor::timerCallback()
     const float voicePeakL = audioProcessor.getVoiceChannelPeakLeft();
     const float voicePeakR = audioProcessor.getVoiceChannelPeakRight();
     const float voicePeak = juce::jmax(voicePeakL, voicePeakR);
-    voicePeakMeter.setPeak(voicePeakL, voicePeakR);
+    if (refreshMeters)
+        voicePeakMeter.setPeak(voicePeakL, voicePeakR);
     clipPulseNeedsRepaint |= updateClipPulseState(voicePeak, voiceClipStartMs, voiceClipPulsing);
     {
         float db = -60.0f;
@@ -12466,23 +12498,28 @@ void NinjamVst3AudioProcessorEditor::timerCallback()
     }
 
     const auto localChord = audioProcessor.getLocalChordLabel();
-    const auto localChordStats = "CPU " + juce::String(audioProcessor.getLocalChordCpuPercent(), 2)
-                               + "%  MEM ~" + juce::String(audioProcessor.getLocalChordMemoryKb()) + " KB";
     const auto localChordText = "Chord: " + localChord;
     if (localChordLabel.getText() != localChordText)
         localChordLabel.setText(localChordText, juce::dontSendNotification);
-    if (audioProcessor.isChordDetectionEnabled())
-        localChordLabel.setTooltip("Local channel 1 chord: " + localChord + "\n" + localChordStats);
-    else
-        localChordLabel.setTooltip("Local chord detection is off. Enable it in Options.");
-    const auto compactChordStats = localChordStats.replace("  MEM", " M");
-    if (localChordStatsLabel.getText() != compactChordStats)
-        localChordStatsLabel.setText(compactChordStats, juce::dontSendNotification);
+    if (nowMs >= nextLocalStatsMs)
+    {
+        nextLocalStatsMs = nowMs + (lowCpuMode ? 2000.0 : 1000.0);
+        const auto localChordStats = "CPU " + juce::String(audioProcessor.getLocalChordCpuPercent(), 2)
+                                   + "%  MEM ~" + juce::String(audioProcessor.getLocalChordMemoryKb()) + " KB";
+        if (audioProcessor.isChordDetectionEnabled())
+            localChordLabel.setTooltip("Local channel 1 chord: " + localChord + "\n" + localChordStats);
+        else
+            localChordLabel.setTooltip("Local chord detection is off. Enable it in Options.");
+        const auto compactChordStats = localChordStats.replace("  MEM", " M");
+        if (localChordStatsLabel.getText() != compactChordStats)
+            localChordStatsLabel.setText(compactChordStats, juce::dontSendNotification);
+    }
 
     const float masterPeakL = audioProcessor.getMasterPeakLeft();
     const float masterPeakR = audioProcessor.getMasterPeakRight();
     const float masterPk = juce::jmax(masterPeakL, masterPeakR);
-    masterPeakMeter.setPeak(masterPeakL, masterPeakR);
+    if (refreshMeters)
+        masterPeakMeter.setPeak(masterPeakL, masterPeakR);
     clipPulseNeedsRepaint |= updateClipPulseState(masterPk, masterClipStartMs, masterClipPulsing);
     {
         if (masterLufsMode)
@@ -12761,31 +12798,31 @@ void NinjamVst3AudioProcessorEditor::timerCallback()
         }
     }
 
-    intervalDisplay.repaint();
 
     // Advance video background frame if active (Windows only)
 #if JUCE_WINDOWS
-    if (videoFrameReader != nullptr)
+    if (videoFrameReader != nullptr && !lowCpuMode && isShowing())
     {
-        auto frame = videoFrameReader->getLatestFrame();
         const bool samplerVisible = samplePadsWindow != nullptr && samplePadsWindow->isVisible();
         const bool samplerMouseBusy = samplerVisible
             && juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown();
         const double minimumBackgroundRepaintMs = abletonHostEditor ? 250.0
             : samplerMouseBusy ? 90.0
-            : 0.0;
-        if (frame.isValid()
-            && (minimumBackgroundRepaintMs <= 0.0
-                || nowMs - lastVideoBackgroundRepaintMs >= minimumBackgroundRepaintMs))
+            : 1000.0 / 15.0;
+        if (nowMs - lastVideoBackgroundRepaintMs >= minimumBackgroundRepaintMs)
         {
-            backgroundImage = std::move(frame);
-            lastVideoBackgroundRepaintMs = nowMs;
-            backgroundComponent.setBackgroundImage(backgroundImage);
-            if (!mixerImageFromFile)
+            auto frame = videoFrameReader->getLatestFrame();
+            if (frame.isValid())
             {
-                mixerImage = backgroundImage;
-                mixerBackground.setBackgroundImage(mixerImage);
-                userList.setBackgroundImage(mixerImage);
+                backgroundImage = std::move(frame);
+                lastVideoBackgroundRepaintMs = nowMs;
+                backgroundComponent.setBackgroundImage(backgroundImage);
+                if (!mixerImageFromFile)
+                {
+                    mixerImage = backgroundImage;
+                    mixerBackground.setBackgroundImage(mixerImage);
+                    userList.setBackgroundImage(mixerImage);
+                }
             }
         }
     }
@@ -12799,6 +12836,9 @@ void NinjamVst3AudioProcessorEditor::timerCallback()
 
     if (syncButton.getToggleState())
         updateSyncButtonColor();
+
+    if (!refreshMeters)
+        return;
 
     double hostBpm = 0.0;
     bool hostPlaying = false;
@@ -15771,6 +15811,7 @@ void NinjamVst3AudioProcessorEditor::showOptionsMenu()
         menu.addSubMenu("Metronome", metronomeMenu);
     }
     menu.addSubMenu("Transport Sync Source", syncSourceMenu);
+    menu.addItem(95, "Low CPU Mode", true, lowCpuMode);
     if (isAbletonLiveHost() && !audioProcessor.isStandaloneWrapper())
     {
         juce::PopupMenu sizeMenu;
@@ -15800,6 +15841,12 @@ void NinjamVst3AudioProcessorEditor::showOptionsMenu()
         {
             if (result == 0)
                 return;
+            if (result == 95)
+            {
+                lowCpuMode = !lowCpuMode;
+                userList.setLowCpu(lowCpuMode);
+                return;
+            }
             if (result == 40)
             {
                 if (standaloneOptionsMenuHandler)
@@ -16439,7 +16486,7 @@ UserChannelStrip::UserChannelStrip(NinjamVst3AudioProcessor& p, int userIdx)
         addChildComponent(channelNameLabels[i]);
     }
 
-    startTimer(juce::PluginHostType().isAbletonLive() ? 120 : 50);
+
 }
 
 void UserChannelStrip::refreshOutputSelectorItems()
@@ -16485,7 +16532,6 @@ UserChannelStrip::~UserChannelStrip()
     soloButton.setLookAndFeel(nullptr);
     for (int i = 0; i < kMaxRemoteCh; ++i)
         channelSliders[i].setLookAndFeel(nullptr);
-    stopTimer();
 }
 
 int UserChannelStrip::getUserIndex() const
@@ -16552,64 +16598,42 @@ void UserChannelStrip::paintOverChildren(juce::Graphics& g)
     }
 }
 
+juce::Rectangle<int> UserChannelStrip::meterArea(int channel) const
+{
+    const bool main = channel < 0;
+    const auto slider = main ? volumeSlider.getBounds() : channelSliders[channel].getBounds();
+    if (isHorizontalLayout)
+        return { slider.getRight() + (main ? 4 : 1), slider.getY(), main ? 18 : 8, slider.getHeight() };
+    return { slider.getX(), slider.getBottom() + (main ? 0 : 1), slider.getWidth(), 8 };
+}
+
 void UserChannelStrip::paint(juce::Graphics& g)
 {
     g.fillAll(juce::Colours::black.withAlpha(0.45f));
     g.setColour(juce::Colours::black.withAlpha(0.60f));
     g.drawRect(getLocalBounds(), 1);
 
-    const int remotePeakCount = juce::jlimit(0, kMaxRemoteCh, numRemoteChannels);
-    const bool multiChan = isMultiChanPeer && remotePeakCount > 1;
-    const bool showMultiMeter = false;
-
-    if (isHorizontalLayout)
+    const auto area = meterArea();
+    if (g.clipRegionIntersects(area.expanded(3)))
     {
-        auto sliderBounds = volumeSlider.getBounds();
-        constexpr int meterWidth = 18;
-        constexpr int meterGap = 4;
-        juce::Rectangle<int> meterBounds(sliderBounds.getRight() + meterGap, sliderBounds.getY(),
-                                         meterWidth, sliderBounds.getHeight());
-
-        if (showMultiMeter)
-            MasterPeakMeter::drawVerticalMultiMeter(g, meterBounds, channelPeaks, remotePeakCount);
+        if (isHorizontalLayout)
+            MasterPeakMeter::drawVerticalStereoMeter(g, area, currentPeakL, currentPeakR);
         else
-            MasterPeakMeter::drawVerticalStereoMeter(g, meterBounds, currentPeakL, currentPeakR);
-    }
-    else
-    {
-        auto sliderBounds = volumeSlider.getBounds();
-        constexpr int meterHeight = 8;
-        juce::Rectangle<int> meterBounds(sliderBounds.getX(), sliderBounds.getBottom(),
-                                         sliderBounds.getWidth(), meterHeight);
-
-        if (showMultiMeter)
-            MasterPeakMeter::drawHorizontalMultiMeter(g, meterBounds, channelPeaks, remotePeakCount);
-        else
-            MasterPeakMeter::drawHorizontalStereoMeter(g, meterBounds, currentPeakL, currentPeakR);
+            MasterPeakMeter::drawHorizontalStereoMeter(g, area, currentPeakL, currentPeakR);
     }
 
-    if (isExpanded && multiChan)
+    if (isExpanded && isMultiChanPeer && numRemoteChannels > 1)
     {
-        for (int ch = 0; ch < remotePeakCount; ++ch)
+        const int count = juce::jlimit(0, kMaxRemoteCh, numRemoteChannels);
+        for (int ch = 0; ch < count; ++ch)
         {
-            if (!channelSliders[ch].isVisible())
+            const auto channelArea = meterArea(ch);
+            if (!channelSliders[ch].isVisible() || !g.clipRegionIntersects(channelArea.expanded(3)))
                 continue;
-
-            auto sliderBounds = channelSliders[ch].getBounds();
             if (isHorizontalLayout)
-            {
-                constexpr int meterWidth = 8;
-                juce::Rectangle<int> meterBounds(sliderBounds.getRight() + 1, sliderBounds.getY(),
-                                                 meterWidth, sliderBounds.getHeight());
-                MasterPeakMeter::drawVerticalMonoMeter(g, meterBounds, channelPeaks[ch]);
-            }
+                MasterPeakMeter::drawVerticalMonoMeter(g, channelArea, channelPeaks[ch]);
             else
-            {
-                constexpr int meterHeight = 8;
-                juce::Rectangle<int> meterBounds(sliderBounds.getX(), sliderBounds.getBottom() + 1,
-                                                 sliderBounds.getWidth(), meterHeight);
-                MasterPeakMeter::drawHorizontalMonoMeter(g, meterBounds, channelPeaks[ch]);
-            }
+                MasterPeakMeter::drawHorizontalMonoMeter(g, channelArea, channelPeaks[ch]);
         }
     }
 }
@@ -16808,6 +16832,7 @@ void UserChannelStrip::updateInfo(const NinjamVst3AudioProcessor::UserInfo& info
         currentPeakR = 0.0f;
         clipStartMs = 0.0;
         clipPulsing = false;
+        nextTooltipMs = 0.0;
         chordToggleArmed = false;
         isExpanded = false;
         expandButton.setButtonText(isHorizontalLayout ? ">" : "v");
@@ -16923,7 +16948,7 @@ void UserChannelStrip::setClipEnabled(bool enabled)
     processor.setUserClipEnabled(userIndex, enabled);
 }
 
-void UserChannelStrip::timerCallback()
+void UserChannelStrip::updateLevels(bool refreshVisuals, bool lowCpu)
 {
     // Mute a remote user whose pre-fader level reaches +12 dB. The mute stays on
     // until the listener presses M again. Runs before the visibility checks so it
@@ -16943,7 +16968,7 @@ void UserChannelStrip::timerCallback()
         repaint();
     }
 
-    if (!isShowing())
+    if (!refreshVisuals || !isShowing())
         return;
 
     refreshOutputSelectorItems();
@@ -16968,35 +16993,30 @@ void UserChannelStrip::timerCallback()
     peakR = juce::jmax(0.0f, peakR * rightPanGain);
 
     float displayedPeak = juce::jmax(peakL, peakR);
-    bool needRepaint = false;
-
-    if (std::abs(peakL - currentPeakL) > 0.001f || std::abs(peakR - currentPeakR) > 0.001f)
+    if (peakL != currentPeakL || peakR != currentPeakR || displayedPeak > 1.0f)
     {
+        if (MasterPeakMeter::displayChanged(currentPeakL, peakL)
+            || MasterPeakMeter::displayChanged(currentPeakR, peakR))
+            repaint(meterArea().expanded(3));
         currentPeakL = peakL;
         currentPeakR = peakR;
-        float peak = juce::jmax(currentPeakL, currentPeakR);
-        float db = -60.0f;
-        if (peak > 1.0e-6f)
-            db = juce::jlimit(-60.0f, 6.0f, 20.0f * std::log10(peak));
+        const float db = juce::jlimit(-60.0f, 6.0f, MasterPeakMeter::peakToDb(displayedPeak));
         const auto dbText = juce::String(db, 1) + " dB";
         if (dbLabel.getText() != dbText)
             dbLabel.setText(dbText, juce::dontSendNotification);
-        needRepaint = true;
     }
 
-    // Update per-NINJAM-channel peaks for multichan peers (used by collapsed multi-meter + expanded rows)
     const int remoteChannelCount = juce::jlimit(0, kMaxRemoteCh, numRemoteChannels);
     if (isMultiChanPeer && remoteChannelCount > 1)
     {
         for (int ch = 0; ch < remoteChannelCount; ++ch)
         {
-            float chPeak = processor.getUserChannelPeak(userIndex, ch, -1);
-            displayedPeak = juce::jmax(displayedPeak, chPeak);
-            if (std::abs(chPeak - channelPeaks[ch]) > 0.001f)
-            {
-                channelPeaks[ch] = chPeak;
-                needRepaint = true;
-            }
+            const float peak = processor.getUserChannelPeak(userIndex, ch, -1);
+            displayedPeak = juce::jmax(displayedPeak, peak);
+            if (isExpanded && channelSliders[ch].isVisible()
+                && MasterPeakMeter::displayChanged(channelPeaks[ch], peak))
+                repaint(meterArea(ch).expanded(3));
+            channelPeaks[ch] = peak;
         }
     }
 
@@ -17016,30 +17036,29 @@ void UserChannelStrip::timerCallback()
         clipPulsing = false;
     }
     if (clipPulsing || wasPulsing != clipPulsing)
-        needRepaint = true;
+        repaint(); // The clipping pulse surrounds the entire strip.
 
     const auto remoteChord = processor.getUserChordLabel(userIndex);
-    const auto remoteChordStats = "CPU " + juce::String(processor.getUserChordCpuPercent(userIndex), 2)
-                                + "%  MEM ~" + juce::String(processor.getUserChordMemoryKb(userIndex)) + " KB";
     if (chordLabel.getText() != remoteChord)
-    {
         chordLabel.setText(remoteChord, juce::dontSendNotification);
-        needRepaint = true;
-    }
 
-    juce::String chordTooltip;
+    if (nowMs < nextTooltipMs)
+        return;
+    nextTooltipMs = nowMs + (lowCpu ? 2000.0 : 1000.0);
+
+    juce::String tooltip;
     if (!processor.isChordDetectionEnabled())
-        chordTooltip = "Chord detection is off globally. Enable it in Options.";
+        tooltip = "Chord detection is off globally. Enable it in Options.";
     else if (!processor.isUserChordDetectionEnabled(userIndex))
-        chordTooltip = "Chord detection is off for this user. Click to enable.";
+        tooltip = "Chord detection is off for this user. Click to enable.";
     else
-        chordTooltip = "Remote chord: " + remoteChord + "\n" + remoteChordStats + "\nClick to turn it off for this user.";
+        tooltip = "Remote chord: " + remoteChord + "\nCPU "
+                + juce::String(processor.getUserChordCpuPercent(userIndex), 2)
+                + "%  MEM ~" + juce::String(processor.getUserChordMemoryKb(userIndex))
+                + " KB\nClick to turn it off for this user.";
 
-    if (chordLabel.getTooltip() != chordTooltip)
-        chordLabel.setTooltip(chordTooltip);
-
-    if (needRepaint)
-        repaint();
+    if (chordLabel.getTooltip() != tooltip)
+        chordLabel.setTooltip(tooltip);
 }
 
 void UserChannelStrip::mouseDown(const juce::MouseEvent& event)
@@ -17207,8 +17226,21 @@ UserListComponent::UserListComponent(NinjamVst3AudioProcessor& p)
     }
 }
 
+void UserListComponent::timerCallback()
+{
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    const bool refresh = !lowCpu || now >= nextVisualMs;
+    if (refresh)
+        nextVisualMs = now + 95.0; // allow small jitter on the 50 ms timer
+
+    const auto view = viewport.getViewArea();
+    for (auto& strip : strips)
+        strip->updateLevels(refresh && view.intersects(strip->getBounds()), lowCpu);
+}
+
 UserListComponent::~UserListComponent()
 {
+    stopTimer();
     strips.clear();
 }
 
@@ -17304,6 +17336,10 @@ void UserListComponent::updateContent()
             contentComponent.addAndMakeVisible(strip.get());
             strips.push_back(std::move(strip));
         }
+        if (strips.empty())
+            stopTimer();
+        else if (!isTimerRunning())
+            startTimer(juce::PluginHostType().isAbletonLive() ? 120 : 50);
         resized();
     }
     else

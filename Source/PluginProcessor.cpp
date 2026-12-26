@@ -13255,10 +13255,16 @@ int NinjamVst3AudioProcessor::getMasterChordMemoryKb() const
     return chordAnalyzer ? chordAnalyzer->getMemoryKb(BatchedChordAnalyzer::masterTrackIndex) : 0;
 }
 
-std::vector<juce::String> NinjamVst3AudioProcessor::getMasterChordTimeline() const
+bool NinjamVst3AudioProcessor::copyChordTimelineIfChanged(unsigned& revision,
+                                                           std::vector<juce::String>& snapshot) const
 {
+    if (revision == timelineRevision.load())
+        return false;
+
     const juce::ScopedLock lock(masterChordTimelineLock);
-    return masterChordTimeline;
+    snapshot = masterChordTimeline;
+    revision = timelineRevision.load();
+    return true;
 }
 
 juce::String NinjamVst3AudioProcessor::getUserChordLabel(int userIndex) const
@@ -13297,6 +13303,7 @@ void NinjamVst3AudioProcessor::setChordDetectionEnabled(bool enabled)
     {
         const juce::ScopedLock lock(masterChordTimelineLock);
         masterChordTimeline.clear();
+        ++timelineRevision;
         masterChordTimelineInterval = -1;
         masterChordTimelineBpi = 0;
     }
@@ -13360,6 +13367,7 @@ void NinjamVst3AudioProcessor::updateMasterChordTimeline()
         || (int)masterChordTimeline.size() != bpi)
     {
         masterChordTimeline.assign((size_t)bpi, "--");
+        ++timelineRevision;
         masterChordTimelineInterval = interval;
         masterChordTimelineBpi = bpi;
     }
@@ -13369,6 +13377,7 @@ void NinjamVst3AudioProcessor::updateMasterChordTimeline()
         if (label != lastMasterTimelineChordLabel)
         {
             masterChordTimeline[(size_t)beatIndex] = label;
+            ++timelineRevision;
             lastMasterTimelineChordLabel = label;
         }
     }

@@ -220,7 +220,7 @@ public:
     juce::String getMasterChordLabel() const;
     double getMasterChordCpuPercent() const;
     int getMasterChordMemoryKb() const;
-    std::vector<juce::String> getMasterChordTimeline() const;
+    bool copyChordTimelineIfChanged(unsigned& revision, std::vector<juce::String>& snapshot) const;
     void setChordDetectionEnabled(bool enabled);
     bool isChordDetectionEnabled() const;
     void setUserChordDetectionEnabled(int userIndex, bool enabled);
@@ -885,6 +885,7 @@ private:
     std::atomic<bool> chordDetectionEnabled { true };
     std::array<std::atomic<bool>, maxRemoteChordUsers> remoteChordDetectionEnabled;
     std::array<juce::String, maxRemoteChordUsers> remoteChordUserKeys;
+    std::atomic<unsigned> timelineRevision { 1 };
     mutable juce::CriticalSection masterChordTimelineLock;
     std::vector<juce::String> masterChordTimeline;
     juce::String lastMasterTimelineChordLabel;
